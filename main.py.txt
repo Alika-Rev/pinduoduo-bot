@@ -1,0 +1,153 @@
+import re
+import asyncio
+from datetime import datetime
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+import gspread
+from oauth2client.service_account import ServiceAccountCredentials
+
+# ================= НАСТРОЙКИ БОТА =================
+API_TOKEN = '8988247996:AAHeHcxxTD-6TZGqQpmDAPVE6lDXkNXZ1cg'  # Ваш токен из BotFather
+GOOGLE_SHEET_URL = 'https://docs.google.com/spreadsheets/d/198fgn4JSMPKbjHJxfvkizUsNbCCQraXyg3Gmmf-0swg/edit?gid=0#gid=0' # Вставьте сюда полную ссылку на созданную Google-таблицу
+# ==================================================
+
+EXCHANGE_RATE = 13.5  # Курс юаня
+MY_COMMISSION = 200   # Комиссия
+
+bot = Bot(token=API_TOKEN.strip())
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+
+class OrderStates(StatesGroup):
+    waiting_for_product_title = State()
+    waiting_for_client_name = State()
+
+# Функция авторизации и записи в Google Таблицы
+def save_to_google_sheets(client_name, title, price_cny, final_price, url):
+    date_now = datetime.now().strftime("%d.%m.%Y %H:%M")
+    
+    # Очищаем имя для безопасного названия вкладки (макс 30 символов)
+    client_name = re.sub(r'[\\/*?:\[\]]', '', client_name).strip()[:30]
+    if not client_name:
+        client_name = "Клиент"
+
+    # Подключаемся к Google по нашему ключу
+    scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+    creds = ServiceAccountCredentials.from_json_keyfile_name("credentials.json", scope)
+    client = gspread.authorize(creds)
+    
+    # Открываем таблицу
+    spreadsheet = client.open_by_url(GOOGLE_SHEET_URL)
+    
+    # Ищем вкладку с именем клиента, если нет — создаем
+    try:
+        worksheet = spreadsheet.worksheet(client_name)
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title=client_name, rows="100", cols="20")
+        # Добавляем шапку таблицы
+        worksheet.append_row(["Дата", "Имя товара", "Цена CNY", "Итоговая цена", "Ссылка"])
+    
+    # Записываем строчку данных
+    worksheet.append_row([date_now, title, price_cny, final_price, url])
+
+def extract_url(text):
+    url_match = re.search(r'https?://\S+', text)
+    if url_match: return url_match.group(0)
+    domain_match = re.search(r'[\w\-]+\.(?:yangkeduo|pinduoduo)\S+', text)
+    if domain_match: return "https://" + domain_match.group(0)
+    if "yangkeduo.com" in text or "pinduoduo" in text.lower(): return text.strip()
+    return None
+
+@dp.message(Command("start"))
+async def send_welcome(message: types.Message, state: FSMContext):
+    await state.clear()
+    instruction = (
+        "👋 **Бот для Google Таблиц готов к работе!**\n\n"
+        "1️⃣ Отправьте китайский текст товара или ссылку.\n"
+        "2️⃣ Введите название на русском.\n"
+        "3️⃣ Введите имя клиента для записи в онлайн-таблицу."
+    )
+    await message.reply(instruction, parse_mode="Markdown")
+
+@dp.message(OrderStates.waiting_for_product_title)
+async def process_product_title(message: types.Message, state: FSMContext):
+    await state.update_data(saved_title=message.text.strip())
+    await state.set_state(OrderStates.waiting_for_client_name)
+    await message.reply("👤 Отлично! Теперь напишите **ИМЯ КЛИЕНТА**, чтобы бот создал для него вкладку:")
+
+@dp.message(OrderStates.waiting_for_client_name)
+async def process_client_name(message: types.Message, state: FSMContext):
+    client_name = message.text.strip()
+    user_data = await state.get_data()
+    
+    title = user_data.get('saved_title', 'Товар')
+    price_cny = user_data.get('saved_price_cny', 0)
+    final_price = user_data.get('saved_final_price', 0)
+    url = user_data.get('saved_url', 'Ссылка')
+    
+    await message.reply("⏳ Записываю данные в Google Таблицу, подождите секунду...")
+    
+    try:
+        # Запускаем отправку в облако
+        await asyncio.to_thread(save_to_google_sheets, client_name, title, price_cny, final_price, url)
+        await message.reply(
+            f"✅ **Данные успешно добавлены в онлайн-таблицу!**\n\n"
+            f"👤 Вкладка клиента: `{client_name}`\n"
+            f"🛍️ Товар: `{title}`"
+        )
+    except Exception as e:
+        await message.reply(f"❌ Ошибка подключения к Google. Проверьте credentials.json и ссылку. Ошибка: {e}")
+    
+    await state.clear()
+
+@dp.message()
+async def handle_pinduoduo_message(message: types.Message, state: FSMContext):
+    current_state = await state.get_state()
+    if current_state is not None: return
+
+    text = message.text
+    url = extract_url(text)
+    
+    price_match = re.search(r'[￥¥](\d+\.?\d*)', text)
+    if not price_match:
+        price_match = re.search(r'(\d+\.?\d*)\s*元', text)
+    price_cny = float(price_match.group(1)) if price_match else None
+
+    if price_cny is None and not text.replace('.','',1).isdigit():
+        if not url:
+            await message.reply("❌ Это не похоже на цену или ссылку. Попробуйте еще раз.")
+            return
+        await state.update_data(saved_url=url)
+        await message.reply("⚠️ Ссылка распознана! Пожалуйста, введите цену просто цифрой (например: 53):")
+        return
+
+    if text.replace('.','',1).isdigit():
+        price_cny = float(text)
+        user_data = await state.get_data()
+        url = user_data.get('saved_url', 'Ссылка из Pinduoduo')
+
+    final_price = (price_cny * EXCHANGE_RATE) + MY_COMMISSION
+    
+    await state.update_data(
+        saved_url=url if url else "Чистая ссылка",
+        saved_price_cny=price_cny,
+        saved_final_price=round(final_price, 2)
+    )
+    
+    await state.set_state(OrderStates.waiting_for_product_title)
+    await message.reply(
+        f"💰 **Цена посчитана:** {round(final_price, 2)} руб.\n\n"
+        f"🛍️ **Что это за товар?** Напишите название (например: Пиджак):"
+    )
+
+async def main():
+    print("========================================")
+    print(" БОТ СИНХРОНИЗИРОВАН С GOOGLE TABLES!")
+    print("========================================")
+    await dp.start_polling(bot)
+
+if __name__ == '__main__':
+    asyncio.run(main())
